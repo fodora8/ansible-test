@@ -1,0 +1,12 @@
+---
+vcs:
+  vars:
+    vcs_media_dir: /opt/staging/infoscale
+    vcs_response_file: /root/infoscale-install.rsp
+    vcs_expected_release: '9.6'
+    vcs_expected_kernel: '5.14.0-570.51.1.el9_6.x86_64'
+  hosts:
+    vcs01.example.invalid:
+      vcs_node_name: vcs01.example.invalid
+    vcs02.example.invalid:
+      vcs_node_name: vcs02.example.invalid

@@ -1,0 +1,96 @@
+---
+- name: Precheck or install a fresh InfoScale VCS cluster
+  hosts: vcs
+  become: true
+  any_errors_fatal: true
+  strategy: linear
+  gather_facts: true
+  vars:
+    vcs_install: false
+    vcs_leader: "{{ groups['vcs'][0] }}"
+    vcs_node: "{{ vcs_node_name | default(inventory_hostname) }}"
+    vcs_members: "{{ ansible_play_hosts_all | map('extract', hostvars, 'vcs_node_name') | list }}"
+
+  tasks:
+    - name: Validate inventory and per-node platform requirements
+      ansible.builtin.assert:
+        that:
+          - ansible_play_hosts_all | sort == groups['vcs'] | sort
+          - groups['vcs'] | length >= 2
+          - vcs_node_name is defined
+          - vcs_node is match('^[A-Za-z0-9][A-Za-z0-9.-]*$')
+          - ansible_facts.distribution == 'RedHat'
+          - ansible_facts.distribution_major_version in ['8', '9']
+          - ansible_facts.architecture == 'x86_64'
+          - ansible_facts.distribution_version == (vcs_expected_release | default(''))
+          - ansible_facts.kernel == (vcs_expected_kernel | default(''))
+          - ansible_facts.distribution_version == hostvars[vcs_leader].ansible_facts.distribution_version
+        fail_msg: Use the complete cluster inventory and confirm vendor support for every exact release and kernel.
+
+    - name: Verify the installer and inputs on the lead node
+      when: inventory_hostname == vcs_leader
+      block:
+        - name: Validate unique names and installer paths
+          ansible.builtin.assert:
+            that:
+              - vcs_members | unique | length == vcs_members | length
+              - vcs_media_dir | default('') is match('^/')
+              - not (vcs_install | bool) or (vcs_response_file | default('') is match('^/'))
+
+        - name: Inspect staged vendor installer
+          ansible.builtin.stat:
+            path: "{{ vcs_media_dir }}/installer"
+            follow: true
+          register: vcs_installer
+
+        - name: Require an executable vendor installer
+          ansible.builtin.assert:
+            that:
+              - vcs_installer.stat.isreg | default(false)
+              - vcs_installer.stat.executable | default(false)
+
+        - name: Inspect response file for unattended installation
+          when: vcs_install | bool
+          block:
+            - name: Check response file metadata
+              ansible.builtin.stat:
+                path: "{{ vcs_response_file }}"
+              register: vcs_response
+
+            - name: Require a root-owned private response file
+              ansible.builtin.assert:
+                that:
+                  - vcs_response.stat.isreg | default(false)
+                  - vcs_response.stat.uid == 0
+                  - vcs_response.stat.mode in ['0400', '0600']
+
+    - name: Check each node for an existing VCS package before installation
+      ansible.builtin.command:
+        argv: [rpm, -q, VRTSvcs]
+      environment:
+        LC_ALL: C
+      register: vcs_rpm
+      changed_when: false
+      failed_when: vcs_rpm.rc != 1 or 'package VRTSvcs is not installed' not in vcs_rpm.stdout_lines
+      when: vcs_install | bool
+      check_mode: false
+
+    - name: Run the vendor precheck from the lead node
+      ansible.builtin.command:
+        argv: "{{ ['./installer', '-precheck'] + vcs_members }}"
+        chdir: "{{ vcs_media_dir }}"
+      changed_when: false
+      when: inventory_hostname == vcs_leader and not ansible_check_mode
+
+    - name: Install using the reviewed vendor response file
+      ansible.builtin.command:
+        argv: ['./installer', '-responsefile', '{{ vcs_response_file }}']
+        chdir: "{{ vcs_media_dir }}"
+      when: inventory_hostname == vcs_leader and (vcs_install | bool) and not ansible_check_mode
+      no_log: true
+
+    - name: Verify the VCS package on each node after installation
+      ansible.builtin.command:
+        argv: [rpm, -q, VRTSvcs]
+      changed_when: false
+      when: (vcs_install | bool) and not ansible_check_mode
