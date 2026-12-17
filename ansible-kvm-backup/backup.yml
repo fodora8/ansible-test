@@ -178,10 +178,39 @@
             argv: [tar, -tzf, "{{ run_dir.path }}/config.tar.gz", guests/index.tsv, etc/passwd]
           changed_when: false
 
+        - name: Save private uncompressed guest definitions and name index locally
+          ansible.builtin.command:
+            chdir: "{{ run_dir.path }}"
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - -c
+              - |
+                import os
+                import re
+                import shutil
+                import tarfile
+                from pathlib import Path
+
+                os.umask(0o077)
+                for kind in ("persistent", "live"):
+                    (Path("guests") / kind).mkdir(parents=True)
+                with tarfile.open("config.tar.gz", "r|gz") as archive:
+                    for entry in archive:
+                        if entry.name != "guests/index.tsv" and not re.fullmatch(
+                            r"guests/(persistent|live)/[0-9a-fA-F-]{36}[.]xml", entry.name
+                        ):
+                            continue
+                        if not entry.isfile() or not entry.size:
+                            raise ValueError("Invalid guest configuration entry")
+                        with archive.extractfile(entry) as src, open(entry.name, "xb") as dst:
+                            shutil.copyfileobj(src, dst)
+                print(sum(1 for _ in Path("guests").glob("*/*.xml")))
+          register: xml_export
+
         - name: Remove the partial suffix after verification
           ansible.builtin.command:
             argv: [mv, "{{ run_dir.path }}", "{{ completed }}"]
 
         - name: Report the completed backup
           ansible.builtin.debug:
-            msg: "Archive {{ completed }}/config.tar.gz | Guest LUN report {{ completed }}/luns.txt"
+            msg: "Backup {{ completed }}/ contains config.tar.gz, luns.txt and {{ xml_export.stdout }} XML files under guests/"
