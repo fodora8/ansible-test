@@ -50,3 +50,20 @@ After testing noninteractive SSH and privilege escalation, adapt this controller
 ```
 
 Monitor failures and disk usage. No backups expire automatically. Allow space in /var/tmp on each host and memory for Ansible's privileged fetch. Incomplete controller directories end in .partial. Remote temporary files are removed on normal completion and handled task failures. Check for leftover /var/tmp/kvm-backup-* directories after connection loss or interruption.
+
+## View guest LUNs
+
+Open `luns.txt` beside each completed archive or run `tar -xOzf config.tar.gz guests/luns.txt` in its directory. Example with illustrative identifiers follows.
+
+```text
+database01
+  vda -> /dev/mapper/database01_root  WWID=360000000000000000000000000000001
+  vdb -> /dev/mapper/database01_data  WWID=360000000000000000000000000000002
+
+web01
+  sda -> /dev/dm-7  alias=web01_root  WWID=360000000000000000000000000000003
+```
+
+Each line shows the libvirt disk target and configured host path. The report uses persistent XML first, shows a separate live list when mappings differ and labels transient guests. It includes direct block disks (device disk or lun), which can also be local disks or logical volumes. It excludes file images, storage pool references and PCI or SCSI hostdev passthrough.
+
+The host uses python3 or /usr/libexec/platform-python to read XML and Linux sysfs. Multipath WWIDs come from the current device-mapper UUID. Missing devices retain their configured paths. Unknown WWIDs are never guessed. The report does not query the array for volume names or numeric LUN IDs.
