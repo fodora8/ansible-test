@@ -1,0 +1,110 @@
+---
+- name: Back up system libvirt domains and host configuration
+  hosts: kvm_hosts
+  gather_facts: false
+  become: true
+  vars:
+    backup_root: "{{ lookup('env', 'HOME') }}/kvm-backups"
+  tasks:
+    - name: Require a normal run and an absolute controller destination
+      ansible.builtin.assert:
+        that:
+          - not ansible_check_mode
+          - backup_root.startswith('/')
+          - backup_root != '/'
+        fail_msg: Run without --check and set backup_root to a dedicated absolute path.
+
+    - name: Prepare private storage on the controller
+      delegate_to: localhost
+      become: false
+      block:
+        - name: Protect the backup root
+          ansible.builtin.file:
+            path: "{{ backup_root }}"
+            state: directory
+            mode: "0700"
+
+        - name: Reserve a unique directory even for simultaneous runs
+          ansible.builtin.tempfile:
+            path: "{{ backup_root }}"
+            state: directory
+            prefix: >-
+              {{ inventory_hostname | regex_replace('[^A-Za-z0-9_.-]', '_') }}-{{ now(utc=true, fmt='%Y%m%dT%H%M%SZ') }}-
+            suffix: .partial
+          register: run_dir
+
+    - name: Create a private staging directory on the hypervisor
+      ansible.builtin.tempfile:
+        path: /var/tmp
+        state: directory
+        prefix: kvm-backup-
+      register: staging
+
+    - name: Collect and transfer the archive
+      block:
+        - name: Export guest XML and archive host settings with file metadata
+          ansible.builtin.shell: |
+            set -euo pipefail
+            umask 077
+            export LC_ALL=C
+            virt() { virsh --connect qemu:///system "$@"; }
+            mkdir -p guests/{persistent,live}
+            virt list --all --uuid > guests/all.txt
+            virt list --all --persistent --uuid > guests/persistent.txt
+            virt list --uuid > guests/live.txt
+            printf 'uuid\tname\n' > guests/index.tsv
+            while IFS= read -r uuid; do
+              [[ -n "$uuid" ]] || continue
+              [[ "$uuid" =~ ^[0-9a-fA-F-]{36}$ ]] || exit 1
+              name=$(virt domname "$uuid")
+              printf '%s\t%s\n' "$uuid" "$name" >> guests/index.tsv
+              if grep -Fxq "$uuid" guests/persistent.txt; then
+                virt dumpxml --inactive --security-info "$uuid" > "guests/persistent/$uuid.xml"
+                test -s "guests/persistent/$uuid.xml"
+              fi
+              if grep -Fxq "$uuid" guests/live.txt; then
+                virt dumpxml --security-info "$uuid" > "guests/live/$uuid.xml"
+                test -s "guests/live/$uuid.xml"
+              fi
+              test -s "guests/persistent/$uuid.xml" || test -s "guests/live/$uuid.xml"
+            done < guests/all.txt
+            tar --acls --xattrs --selinux --numeric-owner -czf config.tar.gz guests -C / etc
+          args:
+            executable: /bin/bash
+            chdir: "{{ staging.path }}"
+
+        - name: Pull the archive and verify the transfer checksum
+          ansible.builtin.fetch:
+            src: "{{ staging.path }}/config.tar.gz"
+            dest: "{{ run_dir.path }}/config.tar.gz"
+            flat: true
+            validate_checksum: true
+      always:
+        - name: Remove only this run's remote staging directory
+          ansible.builtin.file:
+            path: "{{ staging.path }}"
+            state: absent
+
+    - name: Finalize the controller backup
+      delegate_to: localhost
+      become: false
+      vars:
+        completed: "{{ run_dir.path | regex_replace('[.]partial$', '') }}"
+      block:
+        - name: Restrict the archive to its owner
+          ansible.builtin.file:
+            path: "{{ run_dir.path }}/config.tar.gz"
+            mode: "0600"
+
+        - name: Check that the archive can be read
+          ansible.builtin.command:
+            argv: [tar, -tzf, "{{ run_dir.path }}/config.tar.gz", guests/index.tsv, etc/passwd]
+          changed_when: false
+
+        - name: Remove the partial suffix after verification
+          ansible.builtin.command:
+            argv: [mv, "{{ run_dir.path }}", "{{ completed }}"]
+
+        - name: Report the completed backup
+          ansible.builtin.debug:
+            msg: "{{ completed }}/config.tar.gz"
