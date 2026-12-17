@@ -46,7 +46,7 @@
           ansible.builtin.shell: |
             set -euo pipefail
             umask 077
-            export LC_ALL=C
+            export LC_ALL=C.UTF-8
             virt() { virsh --connect qemu:///system "$@"; }
             mkdir -p guests/{persistent,live}
             virt list --all --uuid > guests/all.txt
@@ -68,10 +68,86 @@
               fi
               test -s "guests/persistent/$uuid.xml" || test -s "guests/live/$uuid.xml"
             done < guests/all.txt
+            python_bin=$(command -v python3 || echo /usr/libexec/platform-python)
+            "$python_bin" - > guests/luns.txt <<'PY'
+            import os
+            import stat
+            import xml.etree.ElementTree as ET
+            from pathlib import Path
+
+            def attribute(directory, key):
+                try:
+                    return (directory / key).read_text().strip()
+                except OSError:
+                    return ""
+
+            def describe(source):
+                try:
+                    device = os.stat(source)
+                except OSError:
+                    return source + "  [unavailable]"
+                if not stat.S_ISBLK(device.st_mode):
+                    return source + "  [not a block device]"
+                number = device.st_rdev
+                sysfs = Path("/sys/dev/block") / "{}:{}".format(os.major(number), os.minor(number))
+                dm_uuid = attribute(sysfs, "dm/uuid")
+                details = [source]
+                if dm_uuid.startswith("mpath-"):
+                    alias = attribute(sysfs, "dm/name")
+                    if alias and source != "/dev/mapper/" + alias:
+                        details.append("alias=" + alias)
+                    details.append("WWID=" + dm_uuid[6:])
+                else:
+                    wwid = attribute(sysfs, "device/wwid") or attribute(sysfs, "wwid")
+                    details.append("WWID=" + (wwid or "unknown"))
+                return "  ".join(details)
+
+            def disks(xml):
+                result = []
+                for disk in ET.parse(xml).findall("./devices/disk"):
+                    if disk.get("type") != "block" or disk.get("device", "disk") not in ("disk", "lun"):
+                        continue
+                    source, target = disk.find("source"), disk.find("target")
+                    if source is not None and source.get("dev"):
+                        result.append((target.get("dev", "?") if target is not None else "?", source.get("dev")))
+                return sorted(result)
+
+            def show(rows):
+                if not rows:
+                    print("  (no direct block disks)")
+                for target, source in rows:
+                    print("  {} -> {}".format(target, describe(source)))
+
+            guests = Path("guests")
+            entries = (guests / "index.tsv").read_text(encoding="utf-8").splitlines()[1:]
+            if not entries:
+                print("No guests found")
+            for entry in sorted(entries, key=lambda row: row.split("\t", 1)[1].lower()):
+                uuid, name = entry.split("\t", 1)
+                saved = guests / "persistent" / (uuid + ".xml")
+                live = guests / "live" / (uuid + ".xml")
+                print(name if saved.exists() else name + " [live only]")
+                configured = disks(saved if saved.exists() else live)
+                show(configured)
+                if saved.exists() and live.exists():
+                    active = disks(live)
+                    if active != configured:
+                        print("  Live mapping differs")
+                        show(active)
+                print()
+            PY
             tar --acls --xattrs --selinux --numeric-owner -czf config.tar.gz guests -C / etc
           args:
             executable: /bin/bash
             chdir: "{{ staging.path }}"
+          environment:
+            PYTHONIOENCODING: utf-8
+
+        - name: Save the guest LUN report beside the archive
+          ansible.builtin.fetch:
+            src: "{{ staging.path }}/guests/luns.txt"
+            dest: "{{ run_dir.path }}/luns.txt"
+            flat: true
 
         - name: Pull the archive and verify the transfer checksum
           ansible.builtin.fetch:
@@ -91,10 +167,11 @@
       vars:
         completed: "{{ run_dir.path | regex_replace('[.]partial$', '') }}"
       block:
-        - name: Restrict the archive to its owner
+        - name: Restrict the archive and report to their owner
           ansible.builtin.file:
-            path: "{{ run_dir.path }}/config.tar.gz"
+            path: "{{ run_dir.path }}/{{ item }}"
             mode: "0600"
+          loop: [config.tar.gz, luns.txt]
 
         - name: Check that the archive can be read
           ansible.builtin.command:
@@ -107,4 +184,4 @@
 
         - name: Report the completed backup
           ansible.builtin.debug:
-            msg: "{{ completed }}/config.tar.gz"
+            msg: "Archive {{ completed }}/config.tar.gz | Guest LUN report {{ completed }}/luns.txt"
