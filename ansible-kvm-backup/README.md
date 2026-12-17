@@ -25,6 +25,21 @@ The default destination is ~/kvm-backups on the controller. Override it with `-e
 
 **Keep backups on encrypted, access-controlled storage.** The archives are gzip compressed, unencrypted and owner-readable/writable (0600). They can contain private keys, password hashes and guest credentials. Keep them out of source control.
 
+## Browse uncompressed XML
+
+Each run also saves individual guest XML files on the controller. Open `guests/index.tsv` to find the UUID for a guest name. The controller copies the XML and index from the downloaded archive without another connection to the host. The host's /etc stays archived.
+
+```text
+config.tar.gz
+luns.txt
+guests/
+  index.tsv
+  persistent/<uuid>.xml
+  live/<uuid>.xml
+```
+
+The XML files can contain credentials. They have owner-only permissions (0600) and need the same protection as the archive.
+
 ## Contents and checks
 
 - `guests/index.tsv` maps UUIDs to guest names.
